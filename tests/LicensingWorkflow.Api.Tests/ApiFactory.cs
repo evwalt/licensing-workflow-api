@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text;
+using LicensingWorkflow.Api.Data;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -23,19 +24,36 @@ public class ApiFactory : WebApplicationFactory<Program>
     private static readonly SymmetricSecurityKey SigningKey =
         new(Encoding.UTF8.GetBytes("test-only-signing-key-that-is-at-least-256-bits-long"));
 
-    private readonly string _dbName = $"file:tests-{Guid.NewGuid():N}?mode=memory&cache=shared";
-    private readonly SqliteConnection _keepAlive;
+    /// <summary>
+    /// Set TEST_SQLSERVER to a SQL Server connection string (no database name) to run the suite against
+    /// SQL Server instead of SQLite. CI does this with a SQL Server container.
+    /// </summary>
+    public static readonly string? SqlServer = Environment.GetEnvironmentVariable("TEST_SQLSERVER");
+
+    public static bool UsesSqlServer => !string.IsNullOrWhiteSpace(SqlServer);
+
+    private readonly string _connectionString;
+    private readonly SqliteConnection? _keepAlive;
 
     public ApiFactory()
     {
+        if (UsesSqlServer)
+        {
+            // A fresh database per factory, created by EnsureCreated on startup and dropped on dispose.
+            _connectionString = $"{SqlServer!.TrimEnd(';')};Database=lw_tests_{Guid.NewGuid():N}";
+            return;
+        }
+
         // A shared in-memory SQLite database lives only while a connection is open.
-        _keepAlive = new SqliteConnection($"Data Source={_dbName}");
+        _connectionString = $"Data Source=file:tests-{Guid.NewGuid():N}?mode=memory&cache=shared";
+        _keepAlive = new SqliteConnection(_connectionString);
         _keepAlive.Open();
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseSetting("ConnectionStrings:Default", $"Data Source={_dbName}");
+        builder.UseSetting("ConnectionStrings:Default", _connectionString);
+        builder.UseSetting("Database:Provider", UsesSqlServer ? "SqlServer" : "Sqlite");
         builder.ConfigureTestServices(services =>
         {
             services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, o =>
@@ -75,8 +93,14 @@ public class ApiFactory : WebApplicationFactory<Program>
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing && UsesSqlServer)
+        {
+            using var scope = Services.CreateScope();
+            scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.EnsureDeleted();
+        }
+
         base.Dispose(disposing);
         if (disposing)
-            _keepAlive.Dispose();
+            _keepAlive?.Dispose();
     }
 }

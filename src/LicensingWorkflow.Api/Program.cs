@@ -13,8 +13,18 @@ builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
 builder.Services.AddSingleton(TimeProvider.System);
 
+// Database:Provider picks the engine: SQLite (default, for local runs and tests) or SQL Server (Azure SQL).
+var provider = builder.Configuration["Database:Provider"] ?? "Sqlite";
+var connectionString = builder.Configuration.GetConnectionString("Default");
 builder.Services.AddDbContext<AppDbContext>(o =>
-    o.UseSqlite(builder.Configuration.GetConnectionString("Default") ?? "Data Source=licensing.db"));
+{
+    if (provider.Equals("SqlServer", StringComparison.OrdinalIgnoreCase))
+        o.UseSqlServer(connectionString, sql => sql.EnableRetryOnFailure()); // ride out transient Azure SQL faults
+    else
+        o.UseSqlite(connectionString ?? "Data Source=licensing.db");
+});
+
+builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>();
 
 // OpenID Connect: tokens come from any OIDC provider (Entra ID, Auth0, Keycloak, Okta).
 // The API reads the provider's discovery document from Auth:Authority to get signing keys,
@@ -38,7 +48,10 @@ var app = builder.Build();
 
 using (var scope = app.Services.CreateScope())
 {
-    scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.EnsureCreated();
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    db.Database.EnsureCreated();
+    if (db.Database.IsSqlServer())
+        SqlServerDatabase.ApplyObjects(db);
 }
 
 if (app.Environment.IsDevelopment())
@@ -50,6 +63,7 @@ app.UseExceptionHandler();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+app.MapHealthChecks("/health"); // App Service health checks; reports database reachability
 
 app.Run();
 

@@ -83,6 +83,24 @@ public class ApplicationsController(AppDbContext db, TimeProvider clock) : Contr
         }
 
         var now = clock.GetUtcNow();
+
+        if (db.Database.IsSqlServer())
+        {
+            // The stored procedure updates the status and writes the audit row in one transaction,
+            // and only if the record is still in the status this request read.
+            var applied = await SqlServerDatabase.RecordTransitionAsync(
+                db, app.Id, app.Status, request.To, User.SubjectId(), request.Note, now);
+            if (!applied)
+                return Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "Application changed",
+                    detail: "Someone else changed this application. Reload it and try again.");
+
+            db.ChangeTracker.Clear();
+            var updated = await db.Applications.Include(a => a.History).FirstAsync(a => a.Id == id);
+            return ToDetail(updated);
+        }
+
         app.History.Add(new StatusChange
         {
             From = app.Status,
