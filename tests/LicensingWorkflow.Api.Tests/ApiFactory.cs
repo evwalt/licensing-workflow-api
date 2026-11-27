@@ -91,14 +91,23 @@ public class ApiFactory : WebApplicationFactory<Program>
         });
     }
 
-    protected override void Dispose(bool disposing)
+    // Dispose() runs DisposeAsync(), which tears down the app's services, so drop the database before that.
+    public override async ValueTask DisposeAsync()
     {
-        if (disposing && UsesSqlServer)
+        if (UsesSqlServer && !_dropped)
         {
-            using var scope = Services.CreateScope();
-            scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.EnsureDeleted();
+            _dropped = true;
+            await using var scope = Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.EnsureDeletedAsync();
         }
 
+        await base.DisposeAsync();
+    }
+
+    private bool _dropped;
+
+    protected override void Dispose(bool disposing)
+    {
         base.Dispose(disposing);
         if (disposing)
             _keepAlive?.Dispose();
