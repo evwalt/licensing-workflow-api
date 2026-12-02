@@ -4,10 +4,10 @@
 
 | Resource | Purpose |
 | --- | --- |
-| App Service (Linux, .NET 10, F1 by default) | Hosts the API. System-assigned managed identity, HTTPS only, TLS 1.2, FTPS off, health check on `/health`. |
-| Azure SQL Database (serverless, free offer) | The data. Microsoft Entra ID logins only, so there is no SQL password. Pauses when the monthly free amount runs out. |
-| Key Vault (RBAC) | Holds the connection string. The web app reads it through a Key Vault reference using its managed identity. |
-| API Management (Consumption) | Public front door: subscription keys and a per-key rate limit. |
+| App Service (Linux, .NET 10, F1 by default) | Hosts the API. System-assigned managed identity, HTTPS only, TLS 1.2, FTPS off, health check on `/health`. Refuses requests without the API Management gateway key. |
+| Azure SQL Database (serverless, free offer) | The data. Microsoft Entra ID logins only, so there is no SQL password. Firewall admits only the web app's outbound addresses. Pauses when the monthly free amount runs out. |
+| Key Vault (RBAC) | Holds the connection string and the gateway key. The web app reads them through Key Vault references using its managed identity. |
+| API Management (Consumption) | Public front door: subscription keys, a per-key rate limit, and the gateway key header added to each request. |
 
 ## 1. Create the resources
 
@@ -76,7 +76,22 @@ curl "<apimGatewayUrl>/api/applications" \
   -H "Authorization: Bearer <access token from your OIDC provider>"
 ```
 
-`/health` answers without a token, so `curl <apimGatewayUrl>/health -H "Ocp-Apim-Subscription-Key: <key>"` is a quick check.
+A request straight to the App Service hostname gets 403, because only API Management adds the gateway key. `/health` answers without a token, so `curl <apimGatewayUrl>/health -H "Ocp-Apim-Subscription-Key: <key>"` is a quick check.
+
+## Network exposure fixes
+
+A review of `infra/main.bicep` with [architecture-governance-kit](https://github.com/evwalt/architecture-governance-kit) (ARB-2026-002, conditions 1 and 2) found two exposures that the tests and the Bicep build did not catch:
+
+1. **API Management could be bypassed.** The App Service default hostname (`*.azurewebsites.net`) is public, so a client with a valid token could call it directly and skip the subscription key and rate limit. Fix: API Management's policy adds an `X-Gateway-Key` header from a secret named value, the web app gets the same key as `Gateway__Key` through a Key Vault reference, and the API returns 403 to any request without it, except `/health`, which App Service's health check calls directly. An access restriction on API Management's address is not possible here: the Consumption tier has no dedicated outbound IP. The key is a new random value on every deployment, so requests can get 403 for a moment while the web app restarts with the new one.
+2. **The SQL firewall admitted all of Azure.** The `AllowAllWindowsAzureIps` rule (`0.0.0.0`) allows any Azure-hosted address, including other customers' resources. Fix: one firewall rule per address in the web app's `possibleOutboundIpAddresses` (`infra/sql-firewall.bicep`). Those addresses are shared with other apps on the same App Service scale unit, so this is narrower, not private. A private endpoint would close it fully but needs VNet integration, which F1 does not support. Redeploy the Bicep after changing the plan's SKU, since outbound addresses can change.
+
+Check: the CI `bicep` job runs [PSRule for Azure](https://azure.github.io/PSRule.Rules.Azure/) on `infra/main.tests.bicep` (`main.bicep` with placeholder parameters), gated on the rules in `ps-rule.yaml`: `Azure.SQL.AllowAzureAccess`, `Azure.SQL.FirewallIPRange`, and a local rule, `LWA.AppService.GatewayKey` (`.ps-rule/Gateway.Rule.yaml`), that requires the `Gateway__Key` app setting. On the Bicep before the fix, `Azure.SQL.AllowAzureAccess` and `LWA.AppService.GatewayKey` fail. `GatewayKeyTests` covers the API side: a valid token without the key gets 403.
+
+To run the check locally (needs PowerShell and the Bicep CLI on `PATH`):
+
+```sh
+pwsh -Command "Install-Module PSRule.Rules.Azure -RequiredVersion 1.47.0 -Scope CurrentUser -Force; Assert-PSRule -InputPath infra/main.tests.bicep -Module PSRule.Rules.Azure"
+```
 
 ## Clean up
 
