@@ -43,3 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: az bicep build --file infra/main.bicep --stdout > /dev/null
+      # PSRule for Azure, limited to the network-exposure rules in ps-rule.yaml: no SQL firewall rule
+      # that admits all of Azure, and the web app requires the API Management gateway key.
+      - name: PSRule for Azure
+        shell: pwsh
+        run: |
+          Install-Module PSRule.Rules.Azure -RequiredVersion 1.47.0 -Scope CurrentUser -Force
+          $env:PATH = "$HOME/.azure/bin:$env:PATH" # the Bicep CLI that az bicep build installed
+          Assert-PSRule -InputPath infra/main.tests.bicep -Module PSRule.Rules.Azure -Outcome Pass,Fail,Error

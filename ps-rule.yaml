@@ -1,0 +1,23 @@
+# PSRule for Azure: checks infra/main.bicep (through infra/main.tests.bicep) in CI.
+# Only the network-exposure rules gate the build. The full Azure baseline also flags choices made on
+# purpose for a free-tier portfolio deployment (F1 plan, single instance, no zones or tags).
+configuration:
+  AZURE_BICEP_FILE_EXPANSION: true
+
+# Local rules (.ps-rule/) need the same binding the Azure module uses, to match on resource type.
+binding:
+  targetName:
+    - name
+  targetType:
+    - resourceType
+    - type
+
+include:
+  module:
+    - PSRule.Rules.Azure
+
+rule:
+  include:
+    - Azure.SQL.AllowAzureAccess # SQL firewall rule 0.0.0.0 (AllowAllWindowsAzureIps) admits all of Azure
+    - Azure.SQL.FirewallIPRange
+    - LWA.AppService.GatewayKey # .ps-rule/Gateway.Rule.yaml

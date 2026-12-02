@@ -1,0 +1,14 @@
+# The App Service hostname is public. Without Gateway__Key the API accepts requests that skip
+# API Management, and with it its subscription key and rate limit.
+---
+apiVersion: github.com/microsoft/PSRule/v1
+kind: Rule
+metadata:
+  name: LWA.AppService.GatewayKey
+spec:
+  type:
+    - Microsoft.Web/sites
+  recommend: Set the Gateway__Key app setting so the API only serves requests that came through API Management.
+  condition:
+    field: properties.siteConfig.appSettings[?@.name == 'Gateway__Key'].value
+    hasValue: true
