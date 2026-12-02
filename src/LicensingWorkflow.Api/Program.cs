@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Serialization;
 using LicensingWorkflow.Api.Auth;
 using LicensingWorkflow.Api.Data;
@@ -60,6 +62,26 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseExceptionHandler();
+
+// When Gateway:Key is set (in Azure), only API Management knows it, so a request straight to the
+// App Service hostname cannot skip API Management's subscription key and rate limit. /health stays
+// open for App Service's own health check.
+var gatewayKey = app.Configuration["Gateway:Key"];
+if (!string.IsNullOrEmpty(gatewayKey))
+{
+    var expected = Encoding.UTF8.GetBytes(gatewayKey);
+    app.Use(async (context, next) =>
+    {
+        var sent = Encoding.UTF8.GetBytes(context.Request.Headers["X-Gateway-Key"].ToString());
+        if (!context.Request.Path.StartsWithSegments("/health") && !CryptographicOperations.FixedTimeEquals(sent, expected))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+        await next();
+    });
+}
+
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();

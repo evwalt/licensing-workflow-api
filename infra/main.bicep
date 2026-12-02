@@ -2,6 +2,8 @@
 // App Service (Linux, .NET 10) -> Azure SQL Database (serverless, free offer), with the connection
 // string in Key Vault and API Management (Consumption) in front. No passwords anywhere: the web app
 // reaches Key Vault and SQL with its managed identity, and SQL accepts Microsoft Entra ID logins only.
+// The SQL firewall admits only the web app's outbound addresses, and the API rejects requests that
+// did not come through API Management (shared gateway key header), so the rate limit cannot be skipped.
 
 @description('Short lowercase prefix for resource names, for example "lwapi".')
 @minLength(3)
@@ -34,6 +36,10 @@ param apimPublisherName string = 'Licensing Workflow API'
 @description('Requests allowed per subscription key per minute through API Management.')
 param apimCallsPerMinute int = 60
 
+@secure()
+@description('Shared key API Management sends to the web app in X-Gateway-Key. Defaults to a new random value on each deployment.')
+param gatewayKey string = newGuid()
+
 var suffix = uniqueString(resourceGroup().id)
 var webAppName = '${prefix}-api-${suffix}'
 var sqlServerName = '${prefix}-sql-${suffix}'
@@ -61,13 +67,14 @@ resource sqlServer 'Microsoft.Sql/servers@2023-08-01-preview' = {
   }
 }
 
-// Lets Azure services (the App Service) reach the server. Clients outside Azure are still blocked.
-resource allowAzureServices 'Microsoft.Sql/servers/firewallRules@2023-08-01-preview' = {
-  parent: sqlServer
-  name: 'AllowAllWindowsAzureIps'
-  properties: {
-    startIpAddress: '0.0.0.0'
-    endIpAddress: '0.0.0.0'
+// Only the web app's outbound addresses reach the server. Not AllowAllWindowsAzureIps (0.0.0.0), which
+// admits every Azure-hosted address, including other customers' resources. A private endpoint would be
+// tighter but needs VNet integration, which the F1 plan does not support.
+module sqlFirewall 'sql-firewall.bicep' = {
+  name: 'sql-firewall'
+  params: {
+    sqlServerName: sqlServer.name
+    ipAddresses: split(webApp.properties.possibleOutboundIpAddresses, ',')
   }
 }
 
@@ -123,6 +130,14 @@ resource connectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' =
   }
 }
 
+resource gatewayKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'gateway-key'
+  properties: {
+    value: gatewayKey
+  }
+}
+
 resource webApp 'Microsoft.Web/sites@2023-12-01' = {
   name: webAppName
   location: location
@@ -145,6 +160,8 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'ConnectionStrings__Default', value: '@Microsoft.KeyVault(SecretUri=${connectionStringSecret.properties.secretUri})' }
         { name: 'Auth__Authority', value: authAuthority }
         { name: 'Auth__Audience', value: authAudience }
+        // Requests without this key in X-Gateway-Key get 403, so callers must go through API Management.
+        { name: 'Gateway__Key', value: '@Microsoft.KeyVault(SecretUri=${gatewayKeySecret.properties.secretUri})' }
       ]
     }
   }
@@ -170,6 +187,16 @@ resource apim 'Microsoft.ApiManagement/service@2023-05-01-preview' = {
   properties: {
     publisherEmail: apimPublisherEmail
     publisherName: apimPublisherName
+  }
+}
+
+resource gatewayKeyNamedValue 'Microsoft.ApiManagement/service/namedValues@2023-05-01-preview' = {
+  parent: apim
+  name: 'gateway-key'
+  properties: {
+    displayName: 'gateway-key'
+    secret: true
+    value: gatewayKey
   }
 }
 
@@ -205,14 +232,16 @@ resource postAll 'Microsoft.ApiManagement/service/apis/operations@2023-05-01-pre
   }
 }
 
-// Rate limit per subscription key. The caller's bearer token passes through to the API unchanged.
+// Rate limit per subscription key, then the gateway key the web app requires (overriding any value the
+// caller sent). The caller's bearer token passes through to the API unchanged.
 resource apiPolicy 'Microsoft.ApiManagement/service/apis/policies@2023-05-01-preview' = {
   parent: api
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound><base /><rate-limit calls="${apimCallsPerMinute}" renewal-period="60" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound><base /><rate-limit calls="${apimCallsPerMinute}" renewal-period="60" /><set-header name="X-Gateway-Key" exists-action="override"><value>{{gateway-key}}</value></set-header></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
+  dependsOn: [gatewayKeyNamedValue]
 }
 
 output webAppName string = webApp.name
