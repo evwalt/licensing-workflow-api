@@ -46,6 +46,6 @@ TEST_SQLSERVER="Server=localhost,1433;User Id=sa;Password=<password>;TrustServer
 
 To deploy to Azure, follow [docs/azure.md](docs/azure.md).
 
-## Not included
+## Roadmap
 
-No user interface, no EF Core migrations (the schema is created on startup), and no file uploads. It is a focused example of the API, data, and security layers. The Azure infrastructure and Deploy workflow are ready to run but have not been deployed to a live Azure subscription yet, so there is no public endpoint.
+A user interface, EF Core migrations (the schema is created on startup today), and file uploads. The Azure infrastructure (Bicep) and Deploy workflow are ready to run against an Azure subscription for a public endpoint.
