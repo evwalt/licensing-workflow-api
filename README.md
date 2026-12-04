@@ -23,7 +23,7 @@ The workflow follows `Draft → Submitted → UnderReview → Approved | Denied`
 - **Azure infrastructure.** Bicep provisions Linux App Service with managed identity, HTTPS-only access, and a health check. It also provisions serverless Azure SQL Database restricted to Microsoft Entra ID logins, Key Vault, and API Management with subscription keys and rate limiting. The app gets its connection string through a Key Vault reference and authenticates to Key Vault and SQL with its managed identity without passwords.
 - **CI/CD.** GitHub Actions runs the tests on SQLite and in a SQL Server container, checks that the Bicep compiles, and runs PSRule for Azure against the network exposure rules. The manual Deploy workflow runs tests, waits for approval in the `production` environment, deploys using GitHub OIDC without a stored Azure secret, and smoke-tests `/health`.
 
-## Design decisions
+## Design Decisions
 
 - **Token validation.** The API accepts access tokens from any OIDC provider, including Microsoft Entra ID, Auth0, Keycloak, and Okta. It retrieves signing keys from the discovery document at `Auth:Authority` and validates the issuer, audience, lifetime, and signature on every request. It preserves the original claim names (`sub`, `name`, and `roles`).
 - **Role and record access.** Authorization policies distinguish applicants from reviewers. Queries restrict applicants' read and write access to their own records. A request for another applicant's record returns 404 in place of 403 to avoid revealing whether the record exists.
@@ -32,7 +32,7 @@ The workflow follows `Draft → Submitted → UnderReview → Approved | Denied`
 - **Database-side queries.** Entity Framework Core translates LINQ filtering, paging, grouping, and counts into SQL. The workload report uses the `dbo.vw_DecisionTimes` view on SQL Server to calculate average days to decision in the database. The schema stores enums as strings and indexes records by owner and status.
 - **Network access.** The API rejects requests that bypass API Management, and the SQL firewall restricts access to the web app's outbound addresses. The Azure deployment guide explains how both exposures were identified and addressed. [Network exposure fixes](docs/azure.md#network-exposure-fixes)
 
-## Getting started
+## Getting Started
 
 ### Prerequisites
 
@@ -44,7 +44,7 @@ Set `Auth:Authority` to your OIDC provider's authority and `Auth:Audience` to yo
 
 The API defaults to SQLite for local development. To use SQL Server, set `Database__Provider=SqlServer` and `ConnectionStrings__Default`. The app creates the tables, view, and stored procedure on startup.
 
-### Run and test locally
+### Run and Test Locally
 
 ```sh
 dotnet test                         # SQLite; SQL Server-only tests are skipped
@@ -69,7 +69,7 @@ Follow the deployment guide to run the Bicep infrastructure and Deploy workflow 
 - Manage schema changes with EF Core migrations. The app currently creates the schema on startup.
 - Support file uploads.
 
-## Repository structure
+## Repository Structure
 
 - `src/LicensingWorkflow.Api/Data/SqlServer/` contains the T-SQL scripts.
 - `infra/main.bicep` defines the Azure infrastructure.
