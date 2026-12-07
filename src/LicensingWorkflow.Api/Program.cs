@@ -3,10 +3,12 @@ using System.Text;
 using System.Text.Json.Serialization;
 using LicensingWorkflow.Api.Auth;
 using LicensingWorkflow.Api.Data;
+using LicensingWorkflow.Api.Import;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 
-var builder = WebApplication.CreateBuilder(args);
+var importOnce = args.Contains("--import-once", StringComparer.Ordinal);
+var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--import-once").ToArray());
 
 builder.Services
     .AddControllers()
@@ -14,6 +16,9 @@ builder.Services
 builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<BatchImporter>();
+if (!importOnce)
+    builder.Services.AddHostedService<ImportWorker>();
 
 // Database:Provider picks the engine: SQLite (default, for local runs and tests) or SQL Server (Azure SQL).
 var provider = builder.Configuration["Database:Provider"] ?? "Sqlite";
@@ -52,8 +57,23 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
+    ImportSchema.Upgrade(db);
     if (db.Database.IsSqlServer())
         SqlServerDatabase.ApplyObjects(db);
+}
+
+if (importOnce)
+{
+    await using var importApp = app;
+    try
+    {
+        return await app.Services.GetRequiredService<BatchImporter>().RunOnceAsync(CancellationToken.None);
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(ex, "Could not scan the legacy import inbox");
+        return 1;
+    }
 }
 
 if (app.Environment.IsDevelopment())
@@ -87,6 +107,7 @@ app.UseAuthorization();
 app.MapControllers();
 app.MapHealthChecks("/health"); // App Service health checks; reports database reachability
 
-app.Run();
+await app.RunAsync();
+return 0;
 
 public partial class Program;

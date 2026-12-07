@@ -23,6 +23,8 @@ public class LicenseApplication
     public DateTimeOffset? SubmittedAt { get; set; }
     public DateTimeOffset? DecidedAt { get; set; }
     public string? ReviewerId { get; set; }
+    public string? LegacyId { get; set; }
+    public DateTimeOffset? LegacyUpdatedAt { get; set; }
 
     public List<StatusChange> History { get; set; } = [];
 }
