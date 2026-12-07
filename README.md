@@ -63,9 +63,68 @@ TEST_SQLSERVER="Server=localhost,1433;User Id=sa;Password=<password>;TrustServer
 
 Follow the deployment guide to run the Bicep infrastructure and Deploy workflow against an Azure subscription for a public endpoint. [Azure deployment guide](docs/azure.md)
 
+## Batch Import (ETL)
+
+The input format is modeled on a Siebel-style CRM export; this project does not connect to Siebel.
+
+### Pipeline
+
+1. **Claim and extract.** Each scan resumes files left in `processing/` and atomically moves new inbox `.csv` files into that folder before computing the SHA-256 of the original bytes and reading the nine columns below. Keep `processing/` on the same filesystem as the inbox. Use UTF-8 and one record per line. Quoted commas and escaped quotes are supported. Write incoming files under a temporary extension and rename them to `.csv` when complete.
+2. **Validate.** All nine fields are required. Dates accept ISO 8601 timestamps or `MM/dd/yyyy HH:mm:ss`. Dates without an offset are treated as UTC. The loader checks the email address and field lengths against the application model and accepts the status codes listed below.
+3. **Transform.** `ROW_ID` becomes the case-sensitive `LegacyId`, `CREATED` and `X_SUBMIT_DT` set the application timestamps, and `LAST_UPD` records the source version. The first and last names become the applicant name. The owner subject is `legacy:<trimmed, lowercase email>`, so applicants only see imported records if their OIDC subject matches. `X_CREDENTIAL_TYPE` sets the license type. `Pending`, `In Review`, `Approved`, and `Denied` map to `Submitted`, `UnderReview`, `Approved`, and `Denied`, respectively. The export supplies no reviewer, decision timestamp, or transition history. If an import changes the status of an existing record, it clears the previous reviewer and decision timestamp.
+4. **Load.** One transaction upserts the valid rows and records the run. It records initial statuses and status changes in application history with actor `import:<runId>` and a note naming the file. A row with a different applicant for an existing `ROW_ID` is rejected for manual review. Other existing rows update only when `LAST_UPD` is newer. An equal or older timestamp counts as skipped. A previously loaded file hash skips the database writes, even under a different filename. On startup, the app adds the import schema to existing SQLite and SQL Server databases.
+5. **Reject.** Invalid rows go into `<file>.rejects.csv` alongside the archived input. Each entry contains the original line as a CSV field and a reason. Reject files are owner-only on non-Windows systems. Keep the archive folder private because rejects contain applicant data. A missing or invalid header is a file-level failure.
+6. **Archive.** After commit, the loader moves claimed files to `archive/<SHA-256>/<file>` by default. A load or archive failure leaves the claimed file in `processing/`. If archiving fails after a successful load, a later scan can finish archiving using the existing hash record.
+7. **Log.** Structured logs report the run ID and row counts, or the prior run ID for a duplicate hash. `ImportRuns` stores one record per committed hash. Its fields are `Id` (the run ID), `FileName`, `Sha256`, `StartedAt`, `EndedAt`, `RowsRead`, `Inserted`, `Updated`, `Skipped`, and `Rejected`.
+
+### Sample Export
+
+[`applications_2026-12-06.csv`](samples/legacy-export/applications_2026-12-06.csv) contains twelve rows, including three invalid rows.
+
+```csv
+ROW_ID,CREATED,LAST_UPD,CON_LAST_NAME,CON_FST_NAME,CON_EMAIL_ADDR,X_CREDENTIAL_TYPE,STATUS_CD,X_SUBMIT_DT
+1-1001,2026-12-01T09:00:00Z,2026-12-06T16:00:00Z,Rivera,Alex,alex.rivera@example.com,Contractor,Pending,2026-12-02T10:00:00Z
+```
+
+An invalid email produces this reject entry.
+
+```csv
+OriginalRow,Reason
+"1-1003,2026-12-01T10:00:00Z,2026-12-06T16:10:00Z,Patel,Jordan,jordan.patel.example.com,Contractor,Pending,2026-12-02T10:20:00Z","CON_EMAIL_ADDR must be an email address of at most 193 characters."
+```
+
+On a fresh database, the sample creates an `ImportRuns` record for `applications_2026-12-06.csv` with its SHA-256, a generated run ID, UTC start and end timestamps, and these counts.
+
+| RowsRead | Inserted | Updated | Skipped | Rejected |
+| --- | --- | --- | --- | --- |
+| 12 | 9 | 0 | 0 | 3 |
+
+### Run Once or on a Schedule
+
+```sh
+mkdir -p /tmp/licensing-inbox
+cp samples/legacy-export/applications_2026-12-06.csv /tmp/licensing-inbox/
+dotnet run --project src/LicensingWorkflow.Api -- --import-once --Import:InboxPath=/tmp/licensing-inbox
+```
+
+The one-shot command exits with code `1` if any file fails to load or archive. Row rejects are counted in a successful run. Use `Import:ArchivePath` to override the archive directory.
+
+Set `Import:InboxPath` when starting the API normally to enable the background worker. It scans on startup and polls every minute by default. Set `Import:PollInterval` to a time span such as `00:05:00` to change the interval. For Windows Task Scheduler or a SQL Server Agent CmdExec job, schedule `dotnet LicensingWorkflow.Api.dll --import-once --Import:InboxPath=C:/imports/inbox` from the published app directory. Use the same database configuration as the API and run under an account with access to the folders and database. Use either the worker or the scheduled command for a given inbox.
+
+### SSIS Equivalent
+
+An SSIS package would use a Flat File Source and data flow transformations to validate and map rows, with the error output writing rejected rows and their reasons to a separate flat file. An Execute SQL Task would upsert staged rows and record the file hash and counts in one transaction. Control flow tasks would check for duplicate hashes before loading and archive the files after commit. SQL Server Agent would schedule the package.
+
+## Reviewer UI (MVC and jQuery)
+
+In Development, open `/review/applications` and sign in as the development reviewer. Create and submit applications through the API with an applicant token to populate the review queue. The list supports status filtering and paging. The detail page shows the status history and the next steps allowed for the signed-in role.
+
+The detail form generates an antiforgery token. jQuery sends it in the `RequestVerificationToken` header, and MVC validates it against the antiforgery cookie before processing the POST. A successful request updates the status and history in place.
+
+The MVC and API controllers use the same application workflow service for record access, status rules, and audit history. Development sign-in and its session cookie are disabled outside Development. The API continues to require validated bearer tokens.
+
 ## Roadmap
 
-- Add a user interface.
 - Manage schema changes with EF Core migrations. The app currently creates the schema on startup.
 - Support file uploads.
 
@@ -73,3 +132,13 @@ Follow the deployment guide to run the Bicep infrastructure and Deploy workflow 
 
 - `src/LicensingWorkflow.Api/Data/SqlServer/` contains the T-SQL scripts.
 - `infra/main.bicep` defines the Azure infrastructure.
+
+## Operations and Data Docs
+
+- [IIS deployment](docs/iis.md)
+- [Nightly SQL Server Agent job](db/agent/nightly-jobs.sql)
+- [Reporting star schema and load SQL](db/reporting/star-schema.sql)
+- [Decision reporting](docs/reporting.md)
+- [Data model](docs/data-model.md)
+- [Legacy CRM import feasibility study](docs/feasibility-legacy-import.md)
+- [ASP.NET MVC 5 migration plan](docs/migration-framework-to-net.md)

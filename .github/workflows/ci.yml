@@ -22,6 +22,7 @@ jobs:
         env:
           ACCEPT_EULA: "Y"
           MSSQL_SA_PASSWORD: CiOnly_Passw0rd!  # throwaway container that exists only for this job
+          MSSQL_AGENT_ENABLED: "true"
         ports:
           - 1433:1433
         options: >-
@@ -37,6 +38,36 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet test --configuration Release
+
+      - name: Check nightly reporting job registration
+        env:
+          SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
+        run: |
+          sqlcmd() {
+            docker exec -i -e LicensingDatabase=LicensingWorkflow -e ReportingJobOwner=LicensingReportingJob "$SQLSERVER_CONTAINER" bash -c '
+              export SQLCMDPASSWORD="$MSSQL_SA_PASSWORD"
+              exec /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b "$@"
+            ' sqlcmd "$@"
+          }
+          sqlcmd -Q "CREATE DATABASE LicensingWorkflow;"
+          sqlcmd <<'SQL'
+          DECLARE @CreateLogin nvarchar(256) =
+              N'CREATE LOGIN [$(ReportingJobOwner)] WITH PASSWORD = ''Aa1!' + CONVERT(nvarchar(36), NEWID()) + N''';';
+          EXEC(@CreateLogin);
+          GO
+          SQL
+          # The procedure can be created before the source tables. This checks registration only.
+          sqlcmd -d LicensingWorkflow < db/reporting/star-schema.sql
+          sqlcmd < db/agent/nightly-jobs.sql
+          sqlcmd -d msdb <<'SQL'
+          IF NOT EXISTS (
+              SELECT 1 FROM dbo.sysjobs
+              WHERE name = N'Licensing Workflow - Nightly Reporting'
+                AND owner_sid = SUSER_SID(N'$(ReportingJobOwner)')
+          )
+              THROW 50014, 'Nightly reporting job missing or assigned to the wrong owner.', 1;
+          GO
+          SQL
 
   bicep:
     runs-on: ubuntu-latest

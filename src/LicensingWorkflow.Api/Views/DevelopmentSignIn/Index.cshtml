@@ -1,0 +1,15 @@
+@model string
+@{
+    ViewData["Title"] = "Development sign-in";
+}
+
+<h1>Development sign-in</h1>
+<form asp-action="Index" method="post">
+    <input type="hidden" name="ReturnUrl" value="@Model">
+    <label for="role">Role</label>
+    <select id="role" name="role">
+        <option value="reviewer">Reviewer</option>
+        <option value="applicant">Applicant</option>
+    </select>
+    <button type="submit">Sign in</button>
+</form>
