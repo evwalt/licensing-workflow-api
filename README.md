@@ -63,9 +63,16 @@ TEST_SQLSERVER="Server=localhost,1433;User Id=sa;Password=<password>;TrustServer
 
 Follow the deployment guide to run the Bicep infrastructure and Deploy workflow against an Azure subscription for a public endpoint. [Azure deployment guide](docs/azure.md)
 
+## Reviewer UI (MVC and jQuery)
+
+In Development, open `/review/applications` and sign in as the development reviewer. Create and submit applications through the API with an applicant token to populate the review queue. The list supports status filtering and paging. The detail page shows the status history and the next steps allowed for the signed-in role.
+
+The detail form generates an antiforgery token. jQuery sends it in the `RequestVerificationToken` header, and MVC validates it against the antiforgery cookie before processing the POST. A successful request updates the status and history in place.
+
+The MVC and API controllers use the same application workflow service for record access, status rules, and audit history. Development sign-in and its session cookie are disabled outside Development. The API continues to require validated bearer tokens.
+
 ## Roadmap
 
-- Add a user interface.
 - Manage schema changes with EF Core migrations. The app currently creates the schema on startup.
 - Support file uploads.
 
