@@ -1,0 +1,27 @@
+@model ApplicationDetail
+@{
+    ViewData["Title"] = $"Application #{Model.Id}";
+}
+
+<h1>Application #@Model.Id</h1>
+<dl>
+    <dt>Applicant</dt>
+    <dd>@Model.ApplicantName</dd>
+    <dt>License type</dt>
+    <dd>@Model.LicenseType</dd>
+</dl>
+
+<p id="transition-message" role="status" aria-live="polite">
+    @if (Model.AllowedNext.Count > 0)
+    {
+        <text>Status updates are unavailable. Make sure JavaScript is enabled and reload the page.</text>
+    }
+</p>
+<div id="application-status">
+    <partial name="_ApplicationStatus" model="Model" />
+</div>
+
+@section Scripts {
+    <script src="~/lib/jquery-3.7.1.min.js" asp-append-version="true"></script>
+    <script src="~/js/review.js" asp-append-version="true"></script>
+}

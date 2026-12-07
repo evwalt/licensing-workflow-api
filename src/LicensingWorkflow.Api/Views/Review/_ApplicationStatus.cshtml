@@ -1,0 +1,59 @@
+@model ApplicationDetail
+
+<h2 id="current-status" tabindex="-1">Status: @Model.Status</h2>
+
+@if (Model.AllowedNext.Count > 0)
+{
+    <form id="transition-form" asp-action="Transition" asp-route-id="@Model.Id" method="post">
+        <p>
+            <label for="to">Next status</label>
+            <select id="to" name="to">
+                @foreach (var status in Model.AllowedNext)
+                {
+                    <option value="@status">@status</option>
+                }
+            </select>
+        </p>
+        <p>
+            <label for="note">Note (optional)</label>
+            <textarea id="note" name="note" maxlength="1000"></textarea>
+        </p>
+        <button type="submit" disabled>Update status</button>
+    </form>
+}
+else
+{
+    <p>No status changes are available.</p>
+}
+
+<h2>Status history</h2>
+@if (Model.History.Count == 0)
+{
+    <p>No status changes recorded.</p>
+}
+else
+{
+    <table>
+        <thead>
+            <tr>
+                <th scope="col">Changed at (UTC)</th>
+                <th scope="col">From</th>
+                <th scope="col">To</th>
+                <th scope="col">Changed by</th>
+                <th scope="col">Note</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var change in Model.History)
+            {
+                <tr>
+                    <td><time datetime="@change.ChangedAt.ToString("O")">@change.ChangedAt.UtcDateTime.ToString("u")</time></td>
+                    <td>@change.From</td>
+                    <td>@change.To</td>
+                    <td>@change.ChangedBy</td>
+                    <td>@change.Note</td>
+                </tr>
+            }
+        </tbody>
+    </table>
+}

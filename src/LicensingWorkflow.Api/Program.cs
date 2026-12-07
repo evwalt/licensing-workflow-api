@@ -4,14 +4,16 @@ using System.Text.Json.Serialization;
 using LicensingWorkflow.Api.Auth;
 using LicensingWorkflow.Api.Data;
 using LicensingWorkflow.Api.Import;
+using LicensingWorkflow.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 
 var importOnce = args.Contains("--import-once", StringComparer.Ordinal);
 var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--import-once").ToArray());
+var isDevelopment = builder.Environment.IsDevelopment();
 
 builder.Services
-    .AddControllers()
+    .AddControllersWithViews()
     .AddJsonOptions(o => o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
@@ -19,6 +21,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<BatchImporter>();
 if (!importOnce)
     builder.Services.AddHostedService<ImportWorker>();
+builder.Services.AddScoped<ApplicationWorkflow>();
 
 // Database:Provider picks the engine: SQLite (default, for local runs and tests) or SQL Server (Azure SQL).
 var provider = builder.Configuration["Database:Provider"] ?? "Sqlite";
@@ -45,6 +48,24 @@ builder.Services
         o.MapInboundClaims = false; // keep OIDC claim names ("sub", "roles") as issued
         o.TokenValidationParameters.NameClaimType = "name";
         o.TokenValidationParameters.RoleClaimType = "roles";
+    })
+    .AddCookie(ReviewerUiAuth.Scheme, o =>
+    {
+        o.LoginPath = "/review/sign-in";
+        o.Events.OnValidatePrincipal = context =>
+        {
+            if (!isDevelopment)
+                context.RejectPrincipal();
+            return Task.CompletedTask;
+        };
+        o.Events.OnRedirectToLogin = context =>
+        {
+            if (isDevelopment && HttpMethods.IsGet(context.Request.Method))
+                context.Response.Redirect(context.RedirectUri);
+            else
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return Task.CompletedTask;
+        };
     });
 
 builder.Services.AddAuthorizationBuilder()
@@ -105,6 +126,7 @@ if (!string.IsNullOrEmpty(gatewayKey))
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+app.MapStaticAssets();
 app.MapHealthChecks("/health"); // App Service health checks; reports database reachability
 
 await app.RunAsync();

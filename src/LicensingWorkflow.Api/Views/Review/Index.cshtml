@@ -1,0 +1,62 @@
+@model ReviewList
+@{
+    ViewData["Title"] = "Applications";
+    var applications = Model.Applications;
+}
+
+<h1>Applications</h1>
+<form asp-action="Index" method="get">
+    <label for="status">Status</label>
+    <select id="status" name="status">
+        <option value="">All statuses</option>
+        @foreach (var status in Enum.GetValues<ApplicationStatus>())
+        {
+            <option value="@status" selected="@(status == Model.Status)">@status</option>
+        }
+    </select>
+    <input type="hidden" name="pageSize" value="@applications.PageSize">
+    <button type="submit">Filter</button>
+</form>
+
+@if (applications.Items.Count == 0)
+{
+    <p>No applications on this page.</p>
+}
+else
+{
+    <table>
+        <thead>
+            <tr>
+                <th scope="col">Application</th>
+                <th scope="col">Applicant</th>
+                <th scope="col">License type</th>
+                <th scope="col">Status</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var application in applications.Items)
+            {
+                <tr>
+                    <th scope="row"><a asp-action="Detail" asp-route-id="@application.Id">#@application.Id</a></th>
+                    <td>@application.ApplicantName</td>
+                    <td>@application.LicenseType</td>
+                    <td>@application.Status</td>
+                </tr>
+            }
+        </tbody>
+    </table>
+}
+
+<nav aria-label="Application pages">
+    @if (applications.Page > 1)
+    {
+        <a asp-action="Index" asp-route-status="@Model.Status" asp-route-page="@(applications.Page - 1)"
+           asp-route-pageSize="@applications.PageSize">Previous</a>
+    }
+    <span>Page @applications.Page (@applications.Total applications)</span>
+    @if ((long)applications.Page * applications.PageSize < applications.Total)
+    {
+        <a asp-action="Index" asp-route-status="@Model.Status" asp-route-page="@(applications.Page + 1)"
+           asp-route-pageSize="@applications.PageSize">Next</a>
+    }
+</nav>

@@ -115,9 +115,16 @@ Set `Import:InboxPath` when starting the API normally to enable the background w
 
 An SSIS package would use a Flat File Source and data flow transformations to validate and map rows, with the error output writing rejected rows and their reasons to a separate flat file. An Execute SQL Task would upsert staged rows and record the file hash and counts in one transaction. Control flow tasks would check for duplicate hashes before loading and archive the files after commit. SQL Server Agent would schedule the package.
 
+## Reviewer UI (MVC and jQuery)
+
+In Development, open `/review/applications` and sign in as the development reviewer. Create and submit applications through the API with an applicant token to populate the review queue. The list supports status filtering and paging. The detail page shows the status history and the next steps allowed for the signed-in role.
+
+The detail form generates an antiforgery token. jQuery sends it in the `RequestVerificationToken` header, and MVC validates it against the antiforgery cookie before processing the POST. A successful request updates the status and history in place.
+
+The MVC and API controllers use the same application workflow service for record access, status rules, and audit history. Development sign-in and its session cookie are disabled outside Development. The API continues to require validated bearer tokens.
+
 ## Roadmap
 
-- Add a user interface.
 - Manage schema changes with EF Core migrations. The app currently creates the schema on startup.
 - Support file uploads.
 
