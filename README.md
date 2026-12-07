@@ -132,3 +132,13 @@ The MVC and API controllers use the same application workflow service for record
 
 - `src/LicensingWorkflow.Api/Data/SqlServer/` contains the T-SQL scripts.
 - `infra/main.bicep` defines the Azure infrastructure.
+
+## Operations and Data Docs
+
+- [IIS deployment](docs/iis.md)
+- [Nightly SQL Server Agent job](db/agent/nightly-jobs.sql)
+- [Reporting star schema and load SQL](db/reporting/star-schema.sql)
+- [Decision reporting](docs/reporting.md)
+- [Data model](docs/data-model.md)
+- [Legacy CRM import feasibility study](docs/feasibility-legacy-import.md)
+- [ASP.NET MVC 5 migration plan](docs/migration-framework-to-net.md)
