@@ -1,5 +1,5 @@
 // Azure deployment for the Licensing Workflow API:
-// App Service (Linux, .NET 10) -> Azure SQL Database (serverless, free offer), with the connection
+// App Service (Linux, .NET 10) -> zone-redundant Azure SQL Database, with the connection
 // string in Key Vault and API Management (Consumption) in front. No passwords anywhere: the web app
 // reaches Key Vault and SQL with its managed identity, and SQL accepts Microsoft Entra ID logins only.
 // The SQL firewall admits only the web app's outbound addresses, and the API rejects requests that
@@ -12,9 +12,21 @@ param prefix string
 
 param location string = resourceGroup().location
 
-@description('App Service plan SKU. F1 is free; B1 adds Always On.')
-@allowed(['F1', 'B1'])
-param appServiceSku string = 'F1'
+@description('Standard supports slots and two workers. Premium v3 adds zone redundancy on supported scale units.')
+@allowed(['S1', 'P1v3'])
+param appServiceSku string = 'P1v3'
+
+@minValue(2)
+param appServiceInstances int = 2
+
+@description('Number of days to retain point-in-time restore backups.')
+@minValue(7)
+@maxValue(35)
+param sqlBackupRetentionDays int = 14
+
+@description('Use legacy for the first upgrade of an existing app, cutover to switch SQL identities while retaining rollback access, or shared for a fresh install or completed cutover.')
+@allowed(['legacy', 'cutover', 'shared'])
+param productionIdentityMode string = 'legacy'
 
 @description('Microsoft Entra ID user or group that administers the SQL server (display name).')
 param sqlAdminLogin string
@@ -37,8 +49,8 @@ param apimPublisherName string = 'Licensing Workflow API'
 param apimCallsPerMinute int = 60
 
 @secure()
-@description('Shared key API Management sends to the web app in X-Gateway-Key. Defaults to a new random value on each deployment.')
-param gatewayKey string = newGuid()
+@description('Shared gateway key. Reuse the same secret on infrastructure redeployments.')
+param gatewayKey string
 
 var suffix = uniqueString(resourceGroup().id)
 var webAppName = '${prefix}-api-${suffix}'
@@ -67,14 +79,15 @@ resource sqlServer 'Microsoft.Sql/servers@2023-08-01-preview' = {
   }
 }
 
-// Only the web app's outbound addresses reach the server. Not AllowAllWindowsAzureIps (0.0.0.0), which
-// admits every Azure-hosted address, including other customers' resources. A private endpoint would be
-// tighter but needs VNet integration, which the F1 plan does not support.
+// Only production and staging App Service outbound addresses are allowed through the SQL firewall.
 module sqlFirewall 'sql-firewall.bicep' = {
   name: 'sql-firewall'
   params: {
     sqlServerName: sqlServer.name
-    ipAddresses: split(webApp.properties.possibleOutboundIpAddresses, ',')
+    ipAddresses: union(
+      split(webApp.properties.possibleOutboundIpAddresses, ','),
+      split(staging.properties.possibleOutboundIpAddresses, ',')
+    )
   }
 }
 
@@ -83,14 +96,21 @@ resource sqlDatabase 'Microsoft.Sql/servers/databases@2023-08-01-preview' = {
   name: sqlDatabaseName
   location: location
   sku: {
-    name: 'GP_S_Gen5_2'
+    name: 'GP_Gen5_2'
     tier: 'GeneralPurpose'
   }
   properties: {
-    useFreeLimit: true // Azure SQL Database free offer
-    freeLimitExhaustionBehavior: 'AutoPause' // pause instead of billing when the monthly free amount runs out
-    autoPauseDelay: 60
-    minCapacity: json('0.5')
+    useFreeLimit: false
+    zoneRedundant: true
+    requestedBackupStorageRedundancy: 'Geo'
+  }
+}
+
+resource shortTermRetention 'Microsoft.Sql/servers/databases/backupShortTermRetentionPolicies@2023-08-01-preview' = {
+  parent: sqlDatabase
+  name: 'default'
+  properties: {
+    retentionDays: sqlBackupRetentionDays
   }
 }
 
@@ -100,9 +120,11 @@ resource plan 'Microsoft.Web/serverfarms@2023-12-01' = {
   kind: 'linux'
   sku: {
     name: appServiceSku
+    capacity: appServiceInstances
   }
   properties: {
     reserved: true // Linux
+    zoneRedundant: appServiceSku == 'P1v3'
   }
 }
 
@@ -121,12 +143,17 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
+resource appIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: '${webAppName}-identity'
+  location: location
+}
+
 // The connection string carries no password: the app signs in to SQL with its managed identity.
 resource connectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
-  name: 'sql-connection-string'
+  name: 'sql-connection-string-user-assigned'
   properties: {
-    value: 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Database=${sqlDatabaseName};Authentication=Active Directory Managed Identity;Encrypt=True;'
+    value: 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Database=${sqlDatabaseName};Authentication=Active Directory Managed Identity;User Id=${appIdentity.properties.clientId};Encrypt=True;'
   }
 }
 
@@ -138,42 +165,90 @@ resource gatewayKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   }
 }
 
+var useLegacyConnection = productionIdentityMode == 'legacy'
+var healthPath = useLegacyConnection ? '/health' : '/health/ready'
+var sharedConnectionSetting = {
+  name: 'ConnectionStrings__Default'
+  value: '@Microsoft.KeyVault(SecretUri=${connectionStringSecret.properties.secretUriWithVersion})'
+}
+var legacyConnectionSetting = {
+  name: 'ConnectionStrings__Default'
+  value: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/sql-connection-string)'
+}
+
+var siteConfig = {
+  linuxFxVersion: 'DOTNETCORE|10.0'
+  minTlsVersion: '1.2'
+  ftpsState: 'Disabled'
+  healthCheckPath: healthPath
+  alwaysOn: true
+  appSettings: [
+    { name: 'Database__Provider', value: 'SqlServer' }
+    { name: 'Database__InitializeOnStartup', value: 'false' }
+    { name: 'Auth__Authority', value: authAuthority }
+    { name: 'Auth__Audience', value: authAudience }
+    { name: 'Gateway__Key', value: '@Microsoft.KeyVault(SecretUri=${gatewayKeySecret.properties.secretUriWithVersion})' }
+    { name: 'WEBSITE_WARMUP_PATH', value: healthPath }
+    { name: 'WEBSITE_WARMUP_STATUSES', value: '200' }
+    { name: 'WEBSITE_SWAP_WARMUP_PING_PATH', value: healthPath }
+    { name: 'WEBSITE_SWAP_WARMUP_PING_STATUSES', value: '200' }
+    { name: 'WEBSITE_HEALTHCHECK_MAXPINGFAILURES', value: '2' }
+    { name: 'WEBSITES_CONTAINER_STOP_TIME_LIMIT', value: '40' }
+  ]
+}
+
+var sharedIdentity = {
+  type: 'UserAssigned'
+  userAssignedIdentities: {
+    '${appIdentity.id}': {}
+  }
+}
+
+var productionIdentity = useLegacyConnection ? {
+  type: 'SystemAssigned'
+} : union(sharedIdentity, {
+  type: productionIdentityMode == 'cutover' ? 'SystemAssigned, UserAssigned' : 'UserAssigned'
+})
+
+resource appReadsSecrets 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: keyVault
+  name: guid(keyVault.id, appIdentity.id, keyVaultSecretsUserRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: appIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 resource webApp 'Microsoft.Web/sites@2023-12-01' = {
   name: webAppName
   location: location
   kind: 'app,linux'
-  identity: {
-    type: 'SystemAssigned'
-  }
+  identity: productionIdentity
   properties: {
     serverFarmId: plan.id
+    keyVaultReferenceIdentity: useLegacyConnection ? 'SystemAssigned' : appIdentity.id
     httpsOnly: true
-    siteConfig: {
-      linuxFxVersion: 'DOTNETCORE|10.0'
-      minTlsVersion: '1.2'
-      ftpsState: 'Disabled'
-      healthCheckPath: '/health'
-      alwaysOn: appServiceSku != 'F1' // F1 does not support Always On
-      appSettings: [
-        { name: 'Database__Provider', value: 'SqlServer' }
-        // Key Vault reference: App Service resolves it with the managed identity at startup.
-        { name: 'ConnectionStrings__Default', value: '@Microsoft.KeyVault(SecretUri=${connectionStringSecret.properties.secretUri})' }
-        { name: 'Auth__Authority', value: authAuthority }
-        { name: 'Auth__Audience', value: authAudience }
-        // Requests without this key in X-Gateway-Key get 403, so callers must go through API Management.
-        { name: 'Gateway__Key', value: '@Microsoft.KeyVault(SecretUri=${gatewayKeySecret.properties.secretUri})' }
-      ]
-    }
+    siteConfig: union(siteConfig, {
+      appSettings: concat(siteConfig.appSettings, [useLegacyConnection ? legacyConnectionSetting : sharedConnectionSetting])
+    })
   }
+  dependsOn: [appReadsSecrets]
 }
 
-resource webAppReadsSecrets 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: keyVault
-  name: guid(keyVault.id, webApp.id, keyVaultSecretsUserRoleId)
+resource staging 'Microsoft.Web/sites/slots@2023-12-01' = {
+  parent: webApp
+  name: 'staging'
+  location: location
+  kind: 'app,linux'
+  identity: sharedIdentity
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
-    principalId: webApp.identity.principalId
-    principalType: 'ServicePrincipal'
+    serverFarmId: plan.id
+    keyVaultReferenceIdentity: appIdentity.id
+    httpsOnly: true
+    siteConfig: union(siteConfig, {
+      appSettings: concat(siteConfig.appSettings, [sharedConnectionSetting])
+    })
   }
 }
 
@@ -246,7 +321,8 @@ resource apiPolicy 'Microsoft.ApiManagement/service/apis/policies@2023-05-01-pre
 
 output webAppName string = webApp.name
 output webAppUrl string = 'https://${webApp.properties.defaultHostName}'
-output webAppPrincipalName string = webApp.name // the database user name for CREATE USER ... FROM EXTERNAL PROVIDER
+output webAppPrincipalName string = appIdentity.name
+output stagingUrl string = 'https://${staging.properties.defaultHostName}'
 output sqlServerFqdn string = sqlServer.properties.fullyQualifiedDomainName
 output sqlDatabaseName string = sqlDatabaseName
 output apimGatewayUrl string = '${apim.properties.gatewayUrl}/licensing'

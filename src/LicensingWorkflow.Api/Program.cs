@@ -6,10 +6,14 @@ using LicensingWorkflow.Api.Data;
 using LicensingWorkflow.Api.Import;
 using LicensingWorkflow.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 var importOnce = args.Contains("--import-once", StringComparer.Ordinal);
-var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--import-once").ToArray());
+var initializeDatabase = args.Contains("--initialize-database", StringComparer.Ordinal);
+var builder = WebApplication.CreateBuilder(args.Where(arg => arg is not ("--import-once" or "--initialize-database")).ToArray());
 var isDevelopment = builder.Environment.IsDevelopment();
 
 builder.Services
@@ -19,7 +23,7 @@ builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<BatchImporter>();
-if (!importOnce)
+if (!importOnce && !initializeDatabase)
     builder.Services.AddHostedService<ImportWorker>();
 builder.Services.AddScoped<ApplicationWorkflow>();
 
@@ -29,12 +33,23 @@ var connectionString = builder.Configuration.GetConnectionString("Default");
 builder.Services.AddDbContext<AppDbContext>(o =>
 {
     if (provider.Equals("SqlServer", StringComparison.OrdinalIgnoreCase))
-        o.UseSqlServer(connectionString, sql => sql.EnableRetryOnFailure()); // ride out transient Azure SQL faults
+    {
+        var sqlConnection = new SqlConnectionStringBuilder(connectionString ?? "")
+        {
+            ConnectTimeout = 5,
+            ConnectRetryCount = 0, // EF owns the retry budget.
+        };
+        o.UseSqlServer(sqlConnection.ConnectionString, sql => sql
+            .CommandTimeout(10)
+            .EnableRetryOnFailure(maxRetryCount: 2, maxRetryDelay: TimeSpan.FromSeconds(2), errorNumbersToAdd: null));
+    }
     else
         o.UseSqlite(connectionString ?? "Data Source=licensing.db");
 });
 
-builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>();
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(30));
+builder.Services.AddHealthChecks().AddCheck<DatabaseReadiness>(
+    "database", tags: ["ready"], timeout: TimeSpan.FromSeconds(3));
 
 // OpenID Connect: tokens come from any OIDC provider (Entra ID, Auth0, Keycloak, Okta).
 // The API reads the provider's discovery document from Auth:Authority to get signing keys,
@@ -74,13 +89,21 @@ builder.Services.AddAuthorizationBuilder()
 
 var app = builder.Build();
 
-using (var scope = app.Services.CreateScope())
+if (initializeDatabase || app.Configuration.GetValue("Database:InitializeOnStartup", true))
 {
+    using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
     ImportSchema.Upgrade(db);
+    DecisionReceipt.Upgrade(db);
     if (db.Database.IsSqlServer())
         SqlServerDatabase.ApplyObjects(db);
+}
+
+if (initializeDatabase)
+{
+    await app.DisposeAsync();
+    return 0;
 }
 
 if (importOnce)
@@ -105,8 +128,7 @@ if (app.Environment.IsDevelopment())
 app.UseExceptionHandler();
 
 // When Gateway:Key is set (in Azure), only API Management knows it, so a request straight to the
-// App Service hostname cannot skip API Management's subscription key and rate limit. /health stays
-// open for App Service's own health check.
+// App Service hostname cannot skip API Management's subscription key and rate limit.
 var gatewayKey = app.Configuration["Gateway:Key"];
 if (!string.IsNullOrEmpty(gatewayKey))
 {
@@ -114,7 +136,7 @@ if (!string.IsNullOrEmpty(gatewayKey))
     app.Use(async (context, next) =>
     {
         var sent = Encoding.UTF8.GetBytes(context.Request.Headers["X-Gateway-Key"].ToString());
-        if (!context.Request.Path.StartsWithSegments("/health") && !CryptographicOperations.FixedTimeEquals(sent, expected))
+        if (!IsHealthPath(context.Request.Path) && !CryptographicOperations.FixedTimeEquals(sent, expected))
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
@@ -127,9 +149,15 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 app.MapStaticAssets();
-app.MapHealthChecks("/health"); // App Service health checks; reports database reachability
+var readinessOptions = new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") };
+app.MapHealthChecks("/health/ready", readinessOptions);
+app.MapHealthChecks("/health", readinessOptions);
+app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
 
 await app.RunAsync();
 return 0;
+
+static bool IsHealthPath(PathString path) =>
+    path == "/health" || path == "/health/ready" || path == "/health/live";
 
 public partial class Program;

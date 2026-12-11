@@ -1,8 +1,12 @@
 using System.Net;
 using LicensingWorkflow.Api.Data;
 using LicensingWorkflow.Api.Domain;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 
 namespace LicensingWorkflow.Api.Tests;
 
@@ -19,6 +23,92 @@ public class DatabaseTests : IDisposable
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("Healthy", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Liveness_stays_healthy_when_readiness_loses_the_required_database_schema()
+    {
+        using var client = _factory.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE DecisionReceipts");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health/ready")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+    }
+
+    [SqlServerFact]
+    public async Task Readiness_requires_the_sql_procedure_view_and_import_table()
+    {
+        using var client = _factory.CreateClient();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        await db.Database.ExecuteSqlRawAsync("DROP PROCEDURE dbo.usp_RecordTransition");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health/ready")).StatusCode);
+
+        SqlServerDatabase.ApplyObjects(db);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        await db.Database.ExecuteSqlRawAsync("DROP VIEW dbo.vw_DecisionTimes");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health/ready")).StatusCode);
+
+        SqlServerDatabase.ApplyObjects(db);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE dbo.ImportRuns");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health/ready")).StatusCode);
+    }
+
+    [SqlServerFact]
+    public async Task Readiness_requires_sql_read_and_execute_permissions()
+    {
+        using var client = _factory.CreateClient();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.OpenConnectionAsync();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE USER readiness_worker WITHOUT LOGIN;
+            ALTER ROLE db_datareader ADD MEMBER readiness_worker;
+            GRANT EXECUTE ON OBJECT::dbo.usp_RecordTransition TO readiness_worker;
+            EXECUTE AS USER = 'readiness_worker';
+            """);
+
+        // Use the impersonated session for the probe so the test runs with worker permissions.
+        using var services = new ServiceCollection()
+            .AddDbContext<AppDbContext>(options => options.UseSqlServer(db.Database.GetDbConnection()))
+            .AddSingleton(_factory.Services.GetRequiredService<IHostApplicationLifetime>())
+            .BuildServiceProvider();
+        var readiness = _factory.Services.GetRequiredService<IOptions<HealthCheckServiceOptions>>()
+            .Value.Registrations.Single(check => check.Name == "database").Factory(services);
+        try
+        {
+            var result = await readiness.CheckHealthAsync(new());
+            Assert.Equal(HealthStatus.Healthy, result.Status);
+
+            await db.Database.ExecuteSqlRawAsync("""
+                REVERT;
+                DENY SELECT ON OBJECT::dbo.vw_DecisionTimes TO readiness_worker;
+                EXECUTE AS USER = 'readiness_worker';
+                """);
+            var deniedRead = await Assert.ThrowsAsync<SqlException>(() => readiness.CheckHealthAsync(new()));
+            Assert.Equal(229, deniedRead.Number);
+
+            await db.Database.ExecuteSqlRawAsync("""
+                REVERT;
+                GRANT SELECT ON OBJECT::dbo.vw_DecisionTimes TO readiness_worker;
+                DENY EXECUTE ON OBJECT::dbo.usp_RecordTransition TO readiness_worker;
+                EXECUTE AS USER = 'readiness_worker';
+                """);
+            var deniedExecute = await Assert.ThrowsAsync<SqlException>(() => readiness.CheckHealthAsync(new()));
+            Assert.Equal(50001, deniedExecute.Number);
+        }
+        finally
+        {
+            await db.Database.ExecuteSqlRawAsync("REVERT");
+            await db.Database.CloseConnectionAsync();
+        }
     }
 
     [SqlServerFact]

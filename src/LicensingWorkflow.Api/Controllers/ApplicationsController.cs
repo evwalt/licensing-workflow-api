@@ -42,9 +42,22 @@ public class ApplicationsController(AppDbContext db, TimeProvider clock, Applica
     }
 
     [HttpPost("{id:int}/transitions")]
-    public async Task<ActionResult<ApplicationDetail>> Transition(int id, TransitionRequest request)
+    public async Task<ActionResult<ApplicationDetail>> Transition(int id, TransitionRequest request, CancellationToken cancellationToken)
     {
-        var result = await workflow.TransitionAsync(User, id, request);
+        string? idempotencyKey = null;
+        if (Request.Headers.TryGetValue("Idempotency-Key", out var keys))
+        {
+            idempotencyKey = keys.Count == 1 ? keys[0] : null;
+            if (idempotencyKey is null or { Length: 0 or > 128 }
+                || idempotencyKey.Any(c => c is < '!' or > '~' or ','))
+                return Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid Idempotency-Key",
+                    detail: "Send one key of 1 to 128 visible ASCII characters without commas.");
+
+            if (request.To is not (ApplicationStatus.Approved or ApplicationStatus.Denied))
+                return Problem(statusCode: StatusCodes.Status400BadRequest, title: "Idempotency-Key requires a decision");
+        }
+
+        var result = await workflow.TransitionAsync(User, id, request, idempotencyKey, cancellationToken);
         return result.Failure switch
         {
             TransitionFailure.NotFound => NotFound(),
