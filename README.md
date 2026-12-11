@@ -15,13 +15,14 @@ The workflow follows `Draft → Submitted → UnderReview → Approved | Denied`
 | GET | `/api/applications/{id}` | both | Detail, history, and the next allowed steps |
 | POST | `/api/applications/{id}/transitions` | both | Move to a new status, with an optional note |
 | GET | `/api/reports/workload` | reviewer | Counts by status and average days to decision |
-| GET | `/health` | anyone | Health check, including database reachability |
+| GET | `/health/live` | anyone | Check whether the process responds |
+| GET | `/health/ready` | anyone | Check database access and required decision schema |
 
 ## Architecture
 
 - **Application and data.** The API uses C# 13 on .NET 10, ASP.NET Core MVC controllers, Entity Framework Core, T-SQL, and OIDC bearer tokens. It uses SQLite locally and SQL Server or Azure SQL in production.
-- **Azure infrastructure.** Bicep provisions Linux App Service with managed identity, HTTPS-only access, and a health check. It also provisions serverless Azure SQL Database restricted to Microsoft Entra ID logins, Key Vault, and API Management with subscription keys and rate limiting. The app gets its connection string through a Key Vault reference and authenticates to Key Vault and SQL with its managed identity without passwords.
-- **CI/CD.** GitHub Actions runs the tests on SQLite and in a SQL Server container, checks that the Bicep compiles, and runs PSRule for Azure against the network exposure rules. The manual Deploy workflow runs tests, waits for approval in the `production` environment, deploys using GitHub OIDC without a stored Azure secret, and smoke-tests `/health`.
+- **Azure infrastructure.** Bicep provisions Linux App Service with managed identity, HTTPS-only access, and a health check. It also provisions serverless Azure SQL Database restricted to Microsoft Entra ID logins, Key Vault, and API Management with subscription keys and rate limiting. The app gets its connection string through a Key Vault reference and authenticates to Key Vault and SQL with its managed identity without passwords. Two App Service workers and a staging slot run on a zone-redundant Premium v3 plan, and the zone-redundant Azure SQL database retains 14 days of point-in-time backups. [High availability](docs/high-availability.md)
+- **CI/CD.** GitHub Actions runs the tests on SQLite and in a SQL Server container, checks that the Bicep compiles, and runs PSRule for Azure against the network exposure rules. The manual Deploy workflow runs tests, waits for approval in the `production` environment, deploys using GitHub OIDC without a stored Azure secret, and smoke-tests `/health`. Deployments run one at a time: each publishes to the staging slot, checks readiness, swaps slots, and checks production.
 
 ## Design Decisions
 
@@ -29,6 +30,8 @@ The workflow follows `Draft → Submitted → UnderReview → Approved | Denied`
 - **Role and record access.** Authorization policies distinguish applicants from reviewers. Queries restrict applicants' read and write access to their own records. A request for another applicant's record returns 404 in place of 403 to avoid revealing whether the record exists.
 - **Explicit status transitions.** `StatusTransitions` defines all permitted status changes and the role required for each one. The API returns 409 for an invalid transition from the current status and 403 when the caller lacks the required role.
 - **Atomic updates and audit history.** On SQL Server, the `dbo.usp_RecordTransition` stored procedure checks that the record still has the status the request read, then updates the record and writes its audit row in one transaction. If two reviewers act on the same status concurrently, one succeeds and the other receives 409, preventing a lost update.
+- **Safe Decision Retries.** A reviewer can send `Idempotency-Key` with an approval or denial. The transition, audit row, and original response commit together so that a retry after a lost response cannot record the decision twice. Reusing the key with a changed payload returns 409.
+- **Readiness and Drain.** Database readiness gates worker admission and slot warm-up. On SIGTERM, the host stops accepting new connections and gives in-flight requests up to 30 seconds to finish. EF Core limits retries for transient SQL Server faults. [Availability design and runbooks](docs/high-availability.md)
 - **Database-side queries.** Entity Framework Core translates LINQ filtering, paging, grouping, and counts into SQL. The workload report uses the `dbo.vw_DecisionTimes` view on SQL Server to calculate average days to decision in the database. The schema stores enums as strings and indexes records by owner and status.
 - **Network access.** The API rejects requests that bypass API Management, and the SQL firewall restricts access to the web app's outbound addresses. The Azure deployment guide explains how both exposures were identified and addressed. [Network exposure fixes](docs/azure.md#network-exposure-fixes)
 
@@ -123,18 +126,42 @@ The detail form generates an antiforgery token. jQuery sends it in the `RequestV
 
 The MVC and API controllers use the same application workflow service for record access, status rules, and audit history. Development sign-in and its session cookie are disabled outside Development. The API continues to require validated bearer tokens.
 
+## Results
+
+On an Intel MacBook Pro with a 2.3 GHz dual-core Core i5, 8 GB of memory, macOS 13.7.8, .NET SDK 10.0.400, and Node.js 24.21.0, the restart check sent 20 readiness requests per second to two processes backed by one SQLite database. The client drained one worker, restarted it, and admitted its replacement after readiness passed. Each measured request had one attempt.
+
+```text
+A readmitted after 3193 ms
+Requests: 160; failed: 0; routed A/B: 49/111
+During restart: 63; failed: 0
+Latency (ms): p50 2.82, p95 23.70, p99 147.53, max 155.86
+Drain check: in-flight readiness request completed with HTTP 200 after SIGTERM
+```
+
+Repeat with Node.js 22.13 or later.
+
+```sh
+dotnet build src/LicensingWorkflow.Api -c Release
+node scripts/verify-availability.mjs
+```
+
 ## Roadmap
 
 - Manage schema changes with EF Core migrations. The app currently creates the schema on startup.
+- Run a slot swap, zone failover exercise, and point-in-time restore drill in Azure.
+- Wire gateway availability and error-budget alerts to the operations dashboard.
 - Support file uploads.
 
 ## Repository Structure
 
 - `src/LicensingWorkflow.Api/Data/SqlServer/` contains the T-SQL scripts.
 - `infra/main.bicep` defines the Azure infrastructure.
+- `db/migrations/` contains versioned schema migrations.
+- `scripts/verify-availability.mjs` runs the local availability check.
 
 ## Operations and Data Docs
 
+- [High availability](docs/high-availability.md)
 - [IIS deployment](docs/iis.md)
 - [Nightly SQL Server Agent job](db/agent/nightly-jobs.sql)
 - [Reporting star schema and load SQL](db/reporting/star-schema.sql)

@@ -141,6 +141,63 @@ public class ApplicationsApiTests : IDisposable
     }
 
     [Fact]
+    public async Task Concurrent_retries_replay_the_same_decision_and_write_one_audit_row()
+    {
+        var app = await CreateAs(_alice);
+        await Move(_alice, app.Id, ApplicationStatus.Submitted);
+        await Move(_reviewer, app.Id, ApplicationStatus.UnderReview);
+
+        var outcomes = await Task.WhenAll(
+            Decide(app.Id, ApplicationStatus.Approved, "Checked", "decision-1"),
+            Decide(app.Id, ApplicationStatus.Approved, "Checked", "decision-1"));
+
+        Assert.All(outcomes, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+        var original = await outcomes[0].Content.ReadAsStringAsync();
+        Assert.Equal(original, await outcomes[1].Content.ReadAsStringAsync());
+        var replay = await Decide(app.Id, ApplicationStatus.Approved, "Checked", "decision-1");
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        Assert.Equal(original, await replay.Content.ReadAsStringAsync());
+
+        var detail = await _reviewer.GetFromJsonAsync<ApplicationDetail>($"/api/applications/{app.Id}", Json);
+        Assert.Single(detail!.History, change => change.To == ApplicationStatus.Approved);
+    }
+
+    [Fact]
+    public async Task A_decision_key_cannot_be_reused_for_a_different_payload()
+    {
+        var app = await CreateAs(_alice);
+        await Move(_alice, app.Id, ApplicationStatus.Submitted);
+        await Move(_reviewer, app.Id, ApplicationStatus.UnderReview);
+
+        var invalid = await Decide(app.Id, ApplicationStatus.Approved, null, "one,two");
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        var denied = await Decide(app.Id, ApplicationStatus.Denied, "Incomplete", "decision-2");
+        Assert.Equal(HttpStatusCode.OK, denied.StatusCode);
+
+        var changedStatus = await Decide(app.Id, ApplicationStatus.Approved, "Incomplete", "decision-2");
+        var changedNote = await Decide(app.Id, ApplicationStatus.Denied, "Different", "decision-2");
+        Assert.Equal(HttpStatusCode.Conflict, changedStatus.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, changedNote.StatusCode);
+        Assert.Contains("Idempotency key already used", await changedStatus.Content.ReadAsStringAsync());
+
+        using var anotherReviewer = _factory.ClientFor("another-reviewer", "Another Reviewer", "reviewer");
+        var otherReviewer = await Decide(app.Id, ApplicationStatus.Denied, "Incomplete", "decision-2", anotherReviewer);
+        Assert.Equal(HttpStatusCode.Conflict, otherReviewer.StatusCode);
+        Assert.Contains("Transition not allowed", await otherReviewer.Content.ReadAsStringAsync());
+    }
+
+    private async Task<HttpResponseMessage> Decide(int id, ApplicationStatus status, string? note, string key,
+        HttpClient? client = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/applications/{id}/transitions")
+        {
+            Content = JsonContent.Create(new TransitionRequest(status, note), options: Json),
+        };
+        request.Headers.Add("Idempotency-Key", key);
+        return await (client ?? _reviewer).SendAsync(request);
+    }
+
+    [Fact]
     public async Task Skipping_a_step_returns_409()
     {
         var app = await CreateAs(_alice);

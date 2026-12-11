@@ -16,7 +16,8 @@ public static class SqlServerDatabase
     {
         var assembly = Assembly.GetExecutingAssembly();
         var scripts = assembly.GetManifestResourceNames()
-            .Where(n => n.EndsWith(".sql", StringComparison.Ordinal))
+            .Where(n => n.StartsWith("LicensingWorkflow.Api.Data.SqlServer.", StringComparison.Ordinal)
+                && n.EndsWith(".sql", StringComparison.Ordinal))
             .Order();
 
         foreach (var name in scripts)
@@ -30,19 +31,19 @@ public static class SqlServerDatabase
     /// <summary>Returns false if the application was no longer in <paramref name="from"/> (someone else changed it).</summary>
     public static async Task<bool> RecordTransitionAsync(
         AppDbContext db, int applicationId, ApplicationStatus from, ApplicationStatus to,
-        string changedBy, string? note, DateTimeOffset changedAt)
+        string changedBy, string? note, DateTimeOffset changedAt, CancellationToken cancellationToken = default)
     {
         var applied = new SqlParameter("@Applied", SqlDbType.Bit) { Direction = ParameterDirection.Output };
 
         await db.Database.ExecuteSqlRawAsync(
             "EXEC dbo.usp_RecordTransition @ApplicationId, @FromStatus, @ToStatus, @ChangedBy, @Note, @ChangedAt, @Applied OUTPUT",
-            new SqlParameter("@ApplicationId", applicationId),
+            [new SqlParameter("@ApplicationId", applicationId),
             new SqlParameter("@FromStatus", SqlDbType.NVarChar, 20) { Value = from.ToString() },
             new SqlParameter("@ToStatus", SqlDbType.NVarChar, 20) { Value = to.ToString() },
             new SqlParameter("@ChangedBy", SqlDbType.NVarChar, 200) { Value = changedBy },
             new SqlParameter("@Note", SqlDbType.NVarChar, 1000) { Value = (object?)note ?? DBNull.Value },
             new SqlParameter("@ChangedAt", SqlDbType.DateTimeOffset) { Value = changedAt },
-            applied);
+            applied], cancellationToken);
 
         return applied.Value is true;
     }
